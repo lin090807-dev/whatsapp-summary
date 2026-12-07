@@ -1,27 +1,28 @@
 import io
 import re
+import time
 import zipfile
 from collections import defaultdict
 import streamlit as st
 from google import genai
 
 # 1. 웹페이지 기본 설정
-st.set_page_config(page_title="왓츠앱 시간대별 AI 요약기", page_icon="💬", layout="centered")
+st.set_page_config(page_title="왓츠앱 통합 AI 요약기", page_icon="💬", layout="centered")
 st.title("💬 왓츠앱 시간대별 AI 요약기")
-st.caption("왓츠앱 '대화 내보내기' 파일(.txt 또는 .zip)을 올리면 시간대별로 깔끔하게 정리해 줍니다.")
+st.caption("여러 단톡방 파일(.txt 또는 .zip)을 한꺼번에 올려서 날짜·시간대별로 통합 요약할 수 있습니다.")
 
-# 2. API 키 불러오기 (Secrets 우선, 없으면 직접 입력)
+# 2. API 키 불러오기
 api_key = ""
 try:
     api_key = st.secrets.get("GEMINI_API_KEY", "")
 except Exception:
     pass
 
-# 3. 왼쪽(또는 상단 메뉴) 사이드바 설정
+# 3. 사이드바 설정
 with st.sidebar:
     st.header("⚙️ 요약 설정")
     if not api_key:
-        api_key = st.text_input("Gemini API Key 입력", type="password", help="Google AI Studio에서 발급받은 키를 입력하세요.")
+        api_key = st.text_input("Gemini API Key 입력", type="password")
 
     unit = st.radio(
         "요약 시간 단위",
@@ -32,11 +33,28 @@ with st.sidebar:
         "요약 스타일",
         ["핵심 주제 + 할 일(Action Item)", "핵심만 3줄 요약", "대화 흐름 상세 정리"],
     )
-    st.markdown("---")
-    st.markdown("📱 **파일 내보내기 방법**\n1. 왓츠앱 채팅방 상단 이름 터치\n2. **[대화 내보내기]** → **[미디어 제외]**\n3. 저장된 파일을 여기에 업로드!")
 
-# 4. 파일 읽기 함수 (.zip과 .txt 모두 지원)
+    st.markdown("---")
+    st.subheader("🔍 특정 단어/사람만 모아보기")
+    keyword_input = st.text_input(
+        "필터 키워드 (선택)",
+        placeholder="예: dongjin (비우면 전체 요약)",
+        help="쉼표(,)로 여러 단어를 넣을 수 있습니다. 예: dongjin, 동진",
+    )
+    include_context = st.checkbox("키워드 앞뒤 대화 맥락도 포함", value=True)
+
+    st.markdown("---")
+    st.markdown("📱 **여러 단톡방 요약 팁**\n각 단톡방에서 [대화 내보내기 → 미디어 제외]로 파일을 저장한 뒤, **여러 파일을 한 번에** 드래그하거나 선택해 올리세요!")
+
+# 4. 파일 읽기 및 방 이름 정리
+def clean_room_name(filename: str) -> str:
+    name = re.sub(r"\.(zip|txt)$", "", filename, flags=re.IGNORECASE)
+    name = re.sub(r"^WhatsApp Chat (with |- )", "", name, flags=re.IGNORECASE)
+    name = re.sub(r"(과|와)\s*나눈\s*WhatsApp\s*대화$", "", name)
+    return name.strip() or filename
+
 def read_uploaded_text(uploaded_file) -> str:
+    uploaded_file.seek(0)
     raw_bytes = uploaded_file.read()
     if uploaded_file.name.lower().endswith(".zip"):
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
@@ -50,7 +68,7 @@ def read_uploaded_text(uploaded_file) -> str:
                 raw_bytes = f.read()
     return raw_bytes.decode("utf-8", errors="replace")
 
-# 5. 날짜/시간 추출 함수
+# 5. 날짜/시간 추출
 def extract_date_and_hour(dt_str: str):
     m = re.match(
         r"^(.*?\d{1,4}[./년-]\s*\d{1,2}[./월-]\s*\d{1,4}[.일,]?)\s*(.*)$",
@@ -82,15 +100,13 @@ def extract_date_and_hour(dt_str: str):
 
     return clean_date, hour, f"{hour:02d}:{minute:02d}"
 
-# 6. 왓츠앱 대화 파싱 함수
 IOS_PATTERN = re.compile(r"^\[(.+?)\]\s+([^:]+):\s*(.*)$")
 ANDROID_PATTERN = re.compile(
     r"^(\d{1,4}[./년-]\s*\d{1,2}[./월-]\s*\d{1,4}[.일,]?\s*(?:오전|오후|AM|PM|am|pm)?\s*\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM|am|pm)?)\s*-\s*([^:]+):\s*(.*)$"
 )
 
-def parse_whatsapp_chat(text: str):
-    messages_by_date = defaultdict(list)
-    date_order = []
+def parse_single_chat(text: str, room_name: str):
+    msgs = []
     last_msg = None
 
     for raw_line in text.splitlines():
@@ -112,23 +128,40 @@ def parse_whatsapp_chat(text: str):
             sender = matched.group(2).strip()
             content = matched.group(3).strip()
 
-            if clean_date not in messages_by_date:
-                date_order.append(clean_date)
-
             msg_obj = {
+                "date": clean_date,
                 "hour": hour,
                 "time": time_str,
+                "room": room_name,
                 "sender": sender,
                 "text": content,
             }
-            messages_by_date[clean_date].append(msg_obj)
+            msgs.append(msg_obj)
             last_msg = msg_obj
         else:
-            # 줄바꿈된 이어지는 메시지 처리
             if last_msg is not None and not line.endswith("암호화됩니다."):
                 last_msg["text"] += f" {line}"
 
-    return date_order, messages_by_date
+    return msgs
+
+def filter_by_keywords(msgs: list, keyword_str: str, with_context: bool) -> list:
+    keywords = [k.strip().lower() for k in keyword_str.split(",") if k.strip()]
+    if not keywords:
+        return msgs
+
+    matched_indices = set()
+    for idx, m in enumerate(msgs):
+        haystack = f"{m['room']} {m['sender']} {m['text']}".lower()
+        if any(k in haystack for k in keywords):
+            if with_context:
+                for offset in range(-2, 3):
+                    ni = idx + offset
+                    if 0 <= ni < len(msgs) and msgs[ni]["date"] == m["date"]:
+                        matched_indices.add(ni)
+            else:
+                matched_indices.add(idx)
+
+    return [msgs[i] for i in sorted(matched_indices)]
 
 def get_slot_info(hour: int, unit_choice: str):
     if unit_choice.startswith("1시간"):
@@ -146,103 +179,153 @@ def get_slot_info(hour: int, unit_choice: str):
         else:
             return 18, "18:00 ~ 24:00 (저녁/밤)"
 
-# 7. 메인 화면: 파일 업로드 및 결과 표시
-uploaded_file = st.file_uploader("여기에 왓츠앱 대화 파일을 올려주세요 (.txt 또는 .zip)", type=["txt", "zip"])
+# 6. 메인 화면: 다중 파일 업로드
+uploaded_files = st.file_uploader(
+    "여기에 왓츠앱 대화 파일들을 올려주세요 (여러 파일 동시 선택 가능 · .txt / .zip)",
+    type=["txt", "zip"],
+    accept_multiple_files=True,
+)
 
-if uploaded_file:
-    raw_text = read_uploaded_text(uploaded_file)
-    if not raw_text:
-        st.error("파일에서 텍스트를 읽을 수 없습니다. 올바른 왓츠앱 내보내기 파일인지 확인해 주세요.")
+if uploaded_files:
+    all_messages = []
+    room_counts = {}
+
+    for uf in uploaded_files:
+        room_name = clean_room_name(uf.name)
+        raw_text = read_uploaded_text(uf)
+        if not raw_text:
+            continue
+        parsed_msgs = parse_single_chat(raw_text, room_name)
+        if keyword_input.strip():
+            parsed_msgs = filter_by_keywords(parsed_msgs, keyword_input, include_context)
+
+        all_messages.extend(parsed_msgs)
+        room_counts[room_name] = len(parsed_msgs)
+
+    if not all_messages:
+        st.warning("조건에 맞는 대화를 찾지 못했습니다. 파일 형식이나 필터 키워드를 확인해 주세요.")
         st.stop()
 
-    date_order, messages_by_date = parse_whatsapp_chat(raw_text)
+    # 날짜별 정리
+    messages_by_date = defaultdict(list)
+    for m in all_messages:
+        messages_by_date[m["date"]].append(m)
 
-    if not date_order:
-        st.warning("대화 형식을 인식하지 못했습니다. 파일 첫 몇 줄을 확인해 주세요.")
-        st.code("\n".join(raw_text.splitlines()[:5]))
-        st.stop()
+    sorted_dates = sorted(messages_by_date.keys())
 
-    # 날짜 선택 (기본값: 가장 최신 날짜)
-    selected_date = st.selectbox(
-        "📅 요약할 날짜를 선택하세요",
-        options=list(reversed(date_order)),
-        index=0,
-    )
+    # 업로드된 방 요약 표시
+    room_summary_str = ", ".join([f"**{r}**({c}건)" for r, c in room_counts.items()])
+    st.caption(f"📂 불러온 채팅방 {len(room_counts)}개: {room_summary_str}")
 
-    day_msgs = messages_by_date[selected_date]
+    # 기간 선택 옵션
+    period_options = ["전체 기간 (모든 날짜 한꺼번에)", "최근 7일", "최근 3일"] + list(reversed(sorted_dates))
+    selected_period = st.selectbox("📅 요약할 기간(또는 날짜)을 선택하세요", options=period_options, index=0)
 
-    # 시간대별로 묶기
-    slots = defaultdict(list)
-    slot_names = {}
-    for m in day_msgs:
+    if selected_period == "전체 기간 (모든 날짜 한꺼번에)":
+        target_dates = sorted_dates
+    elif selected_period == "최근 7일":
+        target_dates = sorted_dates[-7:]
+    elif selected_period == "최근 3일":
+        target_dates = sorted_dates[-3:]
+    else:
+        target_dates = [selected_period]
+
+    target_msgs = []
+    for d in target_dates:
+        target_msgs.extend(messages_by_date[d])
+
+    st.info(f"선택한 기간(**{target_dates[0]} ~ {target_dates[-1]}**)에 총 **{len(target_msgs)}개**의 메시지가 있습니다.")
+
+    # 시간대별 대화량 차트 (전체 선택 기간 기준)
+    chart_slots = defaultdict(int)
+    chart_labels = {}
+    for m in target_msgs:
         s_key, s_label = get_slot_info(m["hour"], unit)
-        slots[s_key].append(m)
-        slot_names[s_key] = s_label
+        chart_slots[s_key] += 1
+        chart_labels[s_key] = s_label
+    st.bar_chart({chart_labels[k]: chart_slots[k] for k in sorted(chart_slots.keys())})
 
-    sorted_keys = sorted(slots.keys())
-
-    st.info(f"**{selected_date}**에는 총 **{len(day_msgs)}개**의 메시지({len(sorted_keys)}개 시간대)가 있습니다.")
-
-    # 시간대별 대화량 간단 차트
-    chart_data = {slot_names[k]: len(slots[k]) for k in sorted_keys}
-    st.bar_chart(chart_data)
-
-    # AI 요약 버튼
-    if st.button("✨ 선택한 날짜 시간대별 요약하기", type="primary", use_container_width=True):
+    # AI 요약 실행 버튼
+    if st.button("✨ 선택한 범위 전체 AI 요약하기", type="primary", use_container_width=True):
         if not api_key:
             st.error("사이드바에 Gemini API Key를 먼저 입력해 주세요!")
             st.stop()
 
-        # AI에게 보낼 텍스트 구성
-        grouped_text = []
-        for k in sorted_keys:
-            label = slot_names[k]
-            lines = [f"[{m['time']}] {m['sender']}: {m['text']}" for m in slots[k]]
-            grouped_text.append(f"=== 시간대: {label} (메시지 {len(lines)}개) ===\n" + "\n".join(lines))
+        # 날짜 -> 시간대별로 블록 묶기
+        blocks = []
+        for d in target_dates:
+            day_slots = defaultdict(list)
+            slot_names = {}
+            for m in messages_by_date[d]:
+                s_key, s_label = get_slot_info(m["hour"], unit)
+                day_slots[s_key].append(m)
+                slot_names[s_key] = s_label
 
-        full_prompt_data = "\n\n".join(grouped_text)
+            for s_key in sorted(day_slots.keys()):
+                label = slot_names[s_key]
+                lines = [f"[{m['room']} | {m['time']}] {m['sender']}: {m['text']}" for m in day_slots[s_key]]
+                blocks.append(f"=== 날짜: {d} | 시간대: {label} (메시지 {len(lines)}개) ===\n" + "\n".join(lines))
 
-        prompt = f"""당신은 왓츠앱 대화를 시간대별로 정리해 주는 똑똑한 비서입니다.
-날짜: {selected_date}
-요약 스타일: {style}
+        # 너무 길 경우 안전하게 약 35,000자 단위로 쪼개서 요약
+        MAX_CHARS = 35000
+        chunks = []
+        current_chunk = []
+        current_len = 0
+        for b in blocks:
+            if current_len + len(b) > MAX_CHARS and current_chunk:
+                chunks.append("\n\n".join(current_chunk))
+                current_chunk = [b]
+                current_len = len(b)
+            else:
+                current_chunk.append(b)
+                current_len += len(b)
+        if current_chunk:
+            chunks.append("\n\n".join(current_chunk))
 
-아래에는 시간대별로 미리 분류된 대화 내역이 있습니다.
-반드시 **각 시간대별로** 아래 형식에 맞춰 한국어로 깔끔하게 요약해 주세요. (대화가 없는 시간대는 쓰지 마세요.)
+        client = genai.Client(api_key=api_key)
+        all_summaries = []
+        progress_bar = st.progress(0)
+
+        try:
+            for idx, chunk_text in enumerate(chunks):
+                kw_guide = f"\n참고: 사용자가 특히 '{keyword_input}' 관련 내용에 관심이 있습니다." if keyword_input.strip() else ""
+                prompt = f"""당신은 여러 왓츠앱 단톡방의 대화를 날짜와 시간대별로 깔끔하게 통합 정리해 주는 비서입니다.
+요약 스타일: {style}{kw_guide}
+
+아래에는 날짜·시간대별로 분류된 여러 채팅방의 대화 내역입니다.
+각 줄의 `[채팅방이름 | 시간]`을 참고하여, **날짜 및 시간대별로** 어떤 채팅방에서 무슨 이야기가 오갔는지 한국어로 정리해 주세요.
 
 [출력 형식 예시]
-### 🕒 09:00 ~ 12:00
-* **핵심 요약:** (주요 대화 주제와 결정 사항)
-* **할 일 / 참고:** (내가 답장하거나 챙겨야 할 내용, 없으면 생략)
+### 📅 2026-12-07 | 🕒 09:00 ~ 12:00
+* **[채팅방이름]** 핵심 내용 및 결정 사항
+* **할 일 / 참고:** 챙겨야 할 액션 아이템 (없으면 생략)
 
 ---
 [대화 내역]
-{full_prompt_data}
+{chunk_text}
 """
-
-        with st.spinner("Gemini AI가 시간대별로 대화를 읽고 요약 중입니다..."):
-            try:
-                client = genai.Client(api_key=api_key)
                 response = client.models.generate_content(
                     model="gemini-3.8-flash",
                     contents=prompt,
                 )
-                summary_result = response.text
+                all_summaries.append(response.text)
+                progress_bar.progress((idx + 1) / len(chunks))
+                if idx < len(chunks) - 1:
+                    time.sleep(1)
 
-                st.success("요약이 완료되었습니다!")
-                st.markdown(summary_result)
+            final_summary = "\n\n---\n\n".join(all_summaries)
+            st.success(f"총 {len(chunks)}개 구간 요약이 모두 완료되었습니다!")
+            st.markdown(final_summary)
 
-                st.download_button(
-                    label="📥 요약 결과 파일로 저장 (.txt)",
-                    data=f"[{selected_date} 왓츠앱 시간대별 요약]\n\n{summary_result}",
-                    file_name=f"whatsapp_summary_{selected_date}.txt",
-                    mime="text/plain",
-                )
-            except Exception as e:
-                st.error(f"요약 중 오류가 발생했습니다: {e}")
+            st.download_button(
+                label="📥 전체 요약 결과 파일로 저장 (.txt)",
+                data=f"[왓츠앱 통합 요약 ({target_dates[0]} ~ {target_dates[-1]})]\n\n{final_summary}",
+                file_name=f"whatsapp_summary_{target_dates[0]}_{target_dates[-1]}.txt",
+                mime="text/plain",
+            )
+        except Exception as e:
+            st.error(f"요약 중 오류가 발생했습니다: {e}")
 
-    # 원본 대화 확인용 접기/펼치기
-    with st.expander("🔍 해당 날짜의 시간대별 원본 대화 보기"):
-        for k in sorted_keys:
-            st.markdown(f"**{slot_names[k]}**")
-            for m in slots[k]:
-                st.text(f"[{m['time']}] {m['sender']}: {m['text']}")
+    with st.expander("🔍 불러온 원본 대화 미리보기 (최신 100건)"):
+        for m in target_msgs[-100:]:
+            st.text(f"[{m['date']} {m['time']} | {m['room']}] {m['sender']}: {m['text']}")
